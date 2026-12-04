@@ -1,0 +1,5 @@
+/target/
+/*.toml
+!/Cargo.toml
+!/config.example.toml
+*.toml.session/
