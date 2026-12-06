@@ -1,5 +1,6 @@
 /target/
-/*.toml
-!/Cargo.toml
-!/config.example.toml
-*.toml.session/
+/frontend/node_modules/
+/frontend/dist/
+tdata/
+accounts.txt
+/.env

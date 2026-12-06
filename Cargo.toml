@@ -5,11 +5,36 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = [
+  "form",
+  "http1",
+  "json",
+  "multipart",
+  "tokio",
+] }
+glass_pumpkin = "=2.0.0-rc0"
 clap = { version = "4", features = ["derive"] }
-grammers-client = { version = "0.12", default-features = false }
-grammers-mtsender = "0.12"
-grammers-session = "0.12"
-rpassword = "7"
+dotenvy = "0.15"
+grammers-client = { version = "0.10" }
+grammers-mtsender = "0.10"
+grammers-session = { version = "0.10", features = ["serde"] }
+hermes-tdata = "0.2.1"
+refinery = { version = "0.10", default-features = false, features = [
+  "tokio-postgres",
+] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tokio-postgres = "0.7"
+tower-http = { version = "0.6", features = ["fs"] }
 toml = "1"

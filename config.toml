@@ -1,0 +1,5 @@
+# Путь к tdata аккаунтов.
+tdata_folder = "tdata/"
+
+# Путь к файлу авторизационных данных от аккаунтов.
+# auth_file = "./accounts.txt"

@@ -1,42 +1,20 @@
-mod cli;
-mod config;
-mod news;
-mod session;
-mod telegram;
-
-use std::io::{self, IsTerminal};
-
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use clap::Parser;
+use mailing_bot::{
+    Cli, Config, RuntimeConfig, connect_db, import_sessions, load_tdesktops, migrate, run_web_panel,
+};
 
-use cli::{Cli, Command};
-use config::Config;
-
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main()]
 async fn main() -> Result<()> {
-    let command = Cli::parse().command;
-    let profile = command.profile();
-    let config = Config::load(profile)?;
+    let cli = Cli::parse();
+    let config = Config::load(cli.config())?;
+    let runtime = RuntimeConfig::try_from(config)?;
 
-    let is_login = matches!(command, Command::Login(_));
-    let post = if matches!(command, Command::Post(_)) {
-        let group = config
-            .group_id
-            .context("set group_id in the TOML profile")?;
-        ensure!(!io::stdin().is_terminal(), "pipe the news text to stdin");
-        Some((group, news::read_news(io::stdin().lock())?))
-    } else {
-        None
-    };
-    ensure!(
-        !is_login || io::stdin().is_terminal(),
-        "run login in a terminal"
-    );
+    let desktops = load_tdesktops(&runtime.config.tdata_folder)?;
+    let mut db = connect_db(&runtime.database_url).await?;
+    migrate(&mut db).await?;
+    let imported = import_sessions(&desktops, &mut db).await?;
+    println!("Imported {imported} new Telegram sessions");
 
-    let client = telegram::connect(profile, config.api_id, is_login).await?;
-    if is_login {
-        telegram::login(&client).await
-    } else {
-        telegram::post_or_list_groups(&client, post).await
-    }
+    run_web_panel(db, runtime.api_id).await
 }

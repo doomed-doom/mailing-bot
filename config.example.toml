@@ -1,5 +1,0 @@
-# API ID приложения с https://my.telegram.org/apps
-api_id = 123456
-
-# Для `post` раскомментируйте и подставьте ID из команды `groups`.
-# group_id = -1001234567890
