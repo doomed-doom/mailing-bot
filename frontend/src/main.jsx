@@ -120,7 +120,7 @@ function Overview({ workers, status }) {
     <header className="page-header">
       <p className="eyebrow">Рабочая область</p>
       <div className="page-title"><h1>Обзор воркеров</h1><a className="button" href={createUrl} data-panel-link>Создать воркера</a></div>
-      <p>Выбери аккаунт, чтобы настроить группу и текст рассылки.</p>
+      <p>Выбери аккаунт, чтобы настроить получателя и текст сообщения.</p>
     </header>
     <section className="surface overview" aria-labelledby="overview-title">
       <header className="section-header">
@@ -138,7 +138,7 @@ function Overview({ workers, status }) {
         <li className="worker-state worker-state--empty">Свободная ячейка</li>
       </ul>
     </section>
-    <p className="runtime-note">Фоновые воркеры пока не запускаются.</p>
+    <p className="runtime-note">Отправить сообщение можно из карточки воркера. Автоматической рассылки пока нет.</p>
   </>;
 }
 

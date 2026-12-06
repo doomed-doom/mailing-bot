@@ -1,10 +1,14 @@
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use grammers_client::{Client, SignInError, peer::Peer, tl::types::InputPeerSelf};
+use grammers_client::{
+    Client,
+    client::{ClientConfiguration, NoRetries},
+    peer::Peer,
+    tl::types::InputPeerSelf,
+};
 use grammers_mtsender::SenderPool;
 use grammers_session::types::PeerRef;
 
@@ -108,42 +112,81 @@ fn start_client(session: SharedSession, api_id: i32) -> Client {
 //     Ok(())
 // }
 
-pub async fn post_or_list_groups(client: &Client, post: Option<(i64, String)>) -> Result<()> {
-    ensure!(
-        client.is_authorized().await?,
-        "session is not authorized; run login"
+pub(crate) async fn send_chat_message(
+    session: SharedSession,
+    api_id: i32,
+    user_id: i64,
+    chat_id: i64,
+    text: &str,
+) -> Result<i32> {
+    let SenderPool { runner, handle, .. } = SenderPool::new(Arc::new(session), api_id);
+    let client = Client::with_configuration(
+        handle,
+        ClientConfiguration {
+            retry_policy: Box::new(NoRetries),
+            ..Default::default()
+        },
     );
+    let send = async {
+        let peer = tokio::time::timeout(
+            Duration::from_secs(20),
+            chat_for_sender(&client, user_id, chat_id),
+        )
+        .await
+        .context(
+            "Не удалось подтвердить получателя за отведённое время. Сообщение не отправлено.",
+        )??;
+        let message =
+            tokio::time::timeout(Duration::from_secs(15), client.send_message(peer, text))
+                .await
+                .context("Telegram не подтвердил отправку. Проверь чат перед повтором.")?
+                .context("Ошибка отправки Telegram. Проверь чат перед повтором.")?;
+        ensure!(
+            message.id() > 0,
+            "Telegram не вернул ID сообщения. Проверь чат перед повтором."
+        );
+        Ok(message.id())
+    };
+    tokio::select! {
+        result = send => result,
+        _ = runner.run() => bail!("Связь с Telegram прервалась. Проверь чат перед повтором."),
+    }
+}
 
-    // shortcut: scan dialogs once per command; cache the peer if this becomes a worker.
+async fn chat_for_sender(client: &Client, user_id: i64, chat_id: i64) -> Result<PeerRef> {
+    let user = client
+        .get_me()
+        .await
+        .context("Не удалось подтвердить сессию в Telegram.")?;
+    ensure!(
+        user.id().bare_id() == Some(user_id),
+        "Сессия принадлежит другому аккаунту. Сообщение не отправлено."
+    );
+    if chat_id == user_id {
+        // Use the verified account ID, so grammers can decode short send responses.
+        return Ok(user
+            .to_ref()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .unwrap_or_else(|| user.id().to_ambient_ref()));
+    }
     let mut dialogs = client.iter_dialogs();
-    while let Some(dialog) = dialogs.next().await? {
+    while let Some(dialog) = dialogs
+        .next()
+        .await
+        .context("Не удалось загрузить список диалогов Telegram.")?
+    {
         let peer = dialog.peer();
-        if !matches!(peer, Peer::Group(_)) {
-            continue;
-        }
-        let Some(id) = peer.id().bot_api_dialog_id() else {
-            continue;
-        };
-        match &post {
-            Some((group, text)) if *group == id => {
-                let peer = peer
-                    .to_ref()
-                    .await
-                    .map_err(anyhow::Error::from_boxed)?
-                    .context("group is not accessible")?;
-                let message = client
-                    .send_message(peer, text.as_str())
-                    .await
-                    .context("sending news")?;
-                println!("Posted message {} to group {id}", message.id());
-                return Ok(());
-            }
-            Some(_) => (),
-            None => println!("{id}\t{:?}", peer.name().unwrap_or_default()),
+        if matches!(peer, Peer::Group(_) | Peer::User(_))
+            && peer.id().bot_api_dialog_id() == Some(chat_id)
+        {
+            return peer
+                .to_ref()
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .context("Не удалось проверить доступ к чату.")?
+                .context("У аккаунта нет доступа к выбранному чату.");
         }
     }
-    if let Some((id, _)) = post {
-        bail!("group {id} not found in this account's dialogs; run groups");
-    }
-    Ok(())
+    bail!("Чат не найден в диалогах этого аккаунта.")
 }

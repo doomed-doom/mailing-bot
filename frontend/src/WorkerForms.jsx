@@ -159,10 +159,12 @@ function Settings({ id, details, initialFeedback }) {
   const [message, setMessage] = useState(details.message_text);
   const [unit, setUnit] = useState(details.interval_unit);
   const [interval, setInterval] = useState(details.interval_minutes == null ? '' : String(details.interval_minutes / details.interval_unit));
-  const [saved, setSaved] = useState(details.group_id ?? '');
+  const [saved, setSaved] = useState({ group, message });
   const [feedback, setFeedback] = useState(initialFeedback);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [sending, setSending] = useState(false);
+  const canSend = Boolean(saved.group && saved.message.trim() && saved.group === group && saved.message === message);
 
   async function submit(event) {
     event.preventDefault();
@@ -171,7 +173,7 @@ function Settings({ id, details, initialFeedback }) {
     setFeedback('');
     try {
       await api(`/workers/${id}/settings`, { method: 'POST', body: new URLSearchParams(new FormData(event.currentTarget)) });
-      setSaved(group);
+      setSaved({ group, message: message.replace(/\r\n/g, '\n') });
       setFeedback('Настройки сохранены.');
     } catch (error) {
       setError(error.message);
@@ -180,16 +182,33 @@ function Settings({ id, details, initialFeedback }) {
     }
   }
 
+  async function sendNow() {
+    const recipient = saved.group === id ? 'в «Избранное»' : `в чат ${saved.group}`;
+    if (!canSend || pending || sending || !window.confirm(`Отправить сохранённое сообщение ${recipient}?`)) return;
+    setSending(true);
+    setError('');
+    setFeedback('');
+    try {
+      const body = new URLSearchParams({ group_id: saved.group, message_text: saved.message });
+      const result = await api(`/workers/${id}/send`, { method: 'POST', body });
+      setFeedback(`Сообщение отправлено. ID: ${result.message_id}.`);
+    } catch (error) {
+      setError(error instanceof TypeError ? 'Связь с панелью прервалась. Проверь чат перед повтором.' : error.message);
+    } finally {
+      setSending(false);
+    }
+  }
+
   return <section className="surface card" aria-labelledby="settings-title">
     <header className="section-header">
       <div><h2 id="settings-title">Параметры сообщения</h2><p>Укажи получателя, текст и интервал для этого аккаунта.</p></div>
-      <span className="badge">{saved ? `Группа ${saved}` : 'Группа не привязана'}</span>
+      <span className="badge">{saved.group ? (saved.group === id ? 'Избранное' : `Чат ${saved.group}`) : 'Чат не привязан'}</span>
     </header>
     <form className="settings-form" onSubmit={submit}>
       <div className="field">
-        <label htmlFor="group-id">ID группы Telegram</label>
-        <input id="group-id" name="group_id" value={group} onChange={event => setGroup(event.target.value)} placeholder="-1001234567890" pattern="-[0-9]+" maxLength={20} aria-describedby="group-hint" />
-        <small id="group-hint">Отрицательный ID. Пустое поле снимает привязку.</small>
+        <label htmlFor="group-id">ID чата Telegram</label>
+        <input id="group-id" name="group_id" value={group} onChange={event => setGroup(event.target.value)} placeholder="ID группы или пользователя" pattern="-?[0-9]+" maxLength={20} aria-describedby="group-hint" />
+        <small id="group-hint">ID группы отрицательный, ID пользователя положительный. Свой ID отправляет в «Избранное». Пустое поле снимает привязку.</small>
       </div>
       <div className="field">
         <label htmlFor="message-text">Текст сообщения</label>
@@ -209,9 +228,11 @@ function Settings({ id, details, initialFeedback }) {
         <small id="interval-hint">Целое число от 1. Пустое поле оставляет интервал незаданным.</small>
       </div>
       <footer className="form-actions">
-        <button className="button" type="submit" disabled={pending}>{pending ? 'Сохраняем…' : 'Сохранить настройки'}</button>
+        <button className="button" type="submit" disabled={pending || sending}>{pending ? 'Сохраняем…' : 'Сохранить настройки'}</button>
+        <button className="button quiet" type="button" disabled={!canSend || pending || sending} onClick={sendNow} aria-describedby="send-hint">{sending ? 'Отправляем…' : 'Отправить сейчас'}</button>
         <span className={error ? 'form-error' : 'feedback'} role="status">{error || feedback}</span>
       </footer>
+      <small id="send-hint">{canSend ? 'Для отправки другому человеку у воркера уже должен быть с ним диалог.' : 'Сначала сохрани ID чата и непустой текст.'}</small>
     </form>
   </section>;
 }

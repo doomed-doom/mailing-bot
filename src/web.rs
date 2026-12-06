@@ -12,7 +12,7 @@ use axum::{
 use grammers_session::types::PeerId;
 use hermes_tdata::TDesktop;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_postgres::Client;
 use tower_http::services::ServeDir;
 
@@ -20,14 +20,13 @@ use crate::{
     session::{
         ACCOUNT_PROFILE_END, ACCOUNT_PROFILE_PREFIX, SharedSession, account_profile, import_account,
     },
-    telegram::account_user,
+    telegram::{account_user, send_chat_message},
 };
 
 const ADDRESS: &str = "127.0.0.1:8080";
 const ORIGIN: &str = "http://127.0.0.1:8080";
 const UPLOAD_LIMIT: usize = 8 * 1024 * 1024;
-const INVALID_GROUP: &str =
-    "Введите отрицательный ID группы Telegram, например -1001234567890, или оставьте поле пустым.";
+const INVALID_CHAT: &str = "Введи отрицательный ID группы или положительный ID пользователя Telegram. Пустое поле снимает привязку.";
 
 type ApiError = (StatusCode, &'static str);
 
@@ -53,10 +52,15 @@ pub async fn run_web_panel(db: Client, api_id: i32) -> Result<()> {
             )
             .route("/api/workers/{id}/profile", post(refresh_profile))
             .route(
+                "/api/workers/{id}/send",
+                post(send_now).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
                 "/api/workers/import",
                 post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .layer(Extension(api_id))
+            .layer(Extension(Arc::new(Semaphore::new(1))))
             .layer(middleware::from_fn(local_request))
             .with_state(Arc::new(db)),
     )
@@ -183,7 +187,7 @@ async fn save(
     Path(id): Path<i64>,
     Form(form): Form<AccountForm>,
 ) -> Result<StatusCode, ApiError> {
-    let group = parse_group(&form.group_id).ok_or((StatusCode::BAD_REQUEST, INVALID_GROUP))?;
+    let chat = parse_chat_id(&form.group_id).ok_or((StatusCode::BAD_REQUEST, INVALID_CHAT))?;
     let text = form.message_text.replace("\r\n", "\n");
     if !valid_message(&text) {
         return Err((
@@ -205,7 +209,7 @@ async fn save(
             include_str!("../sql/workers/save_settings.sql"),
             &[
                 &profile.as_bytes(),
-                &group,
+                &chat,
                 &text,
                 &interval,
                 &unit,
@@ -223,6 +227,81 @@ async fn save(
         return Err((StatusCode::NOT_FOUND, "Аккаунт не найден."));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SendForm {
+    group_id: i64,
+    message_text: String,
+}
+
+#[derive(Serialize)]
+struct SentMessage {
+    message_id: i32,
+}
+
+async fn send_now(
+    State(db): State<Arc<Client>>,
+    Extension(api_id): Extension<i32>,
+    Extension(sending): Extension<Arc<Semaphore>>,
+    Path(id): Path<i64>,
+    Form(form): Form<SendForm>,
+) -> Response {
+    let _permit = match sending.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (StatusCode::CONFLICT, "Другая отправка ещё не завершилась.").into_response();
+        }
+    };
+    let profile = account_profile(id);
+    let row = match db
+        .query_opt(
+            include_str!("../sql/workers/message_to_send.sql"),
+            &[&profile.as_bytes()],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Аккаунт не найден.").into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось загрузить параметры отправки.",
+            )
+                .into_response();
+        }
+    };
+    let chat: Option<i64> = row.get(0);
+    let text: &str = row.get(1);
+    if let Err(error) = check_message_to_send(chat, text, &form) {
+        return error.into_response();
+    }
+    let session = match SharedSession::open_account_on(db, id).await {
+        Ok(session) => session,
+        Err(_) => {
+            return (StatusCode::CONFLICT, "Не удалось открыть сессию воркера.").into_response();
+        }
+    };
+    match send_chat_message(session, api_id, id, form.group_id, text).await {
+        Ok(message_id) => Json(SentMessage { message_id }).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+    }
+}
+
+fn check_message_to_send(chat: Option<i64>, text: &str, form: &SendForm) -> Result<(), ApiError> {
+    if !chat.is_some_and(valid_chat_id) || text.trim().is_empty() || !valid_message(text) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Сохрани ID чата и непустой текст перед отправкой.",
+        ));
+    }
+    if chat != Some(form.group_id) || text != form.message_text {
+        return Err((
+            StatusCode::CONFLICT,
+            "Получатель или текст изменились. Обнови страницу перед отправкой.",
+        ));
+    }
+    Ok(())
 }
 
 async fn refresh_profile(
@@ -371,13 +450,17 @@ fn parse_interval(value: &str, unit: i32) -> Option<Option<i32>> {
         .map(Some)
 }
 
-fn parse_group(value: &str) -> Option<Option<i64>> {
+fn parse_chat_id(value: &str) -> Option<Option<i64>> {
     let value = value.trim();
     if value.is_empty() {
         return Some(None);
     }
     let id: i64 = value.parse().ok()?;
-    (id < 0 && PeerId::from_bot_api_dialog_id(id).is_some()).then_some(Some(id))
+    valid_chat_id(id).then_some(Some(id))
+}
+
+fn valid_chat_id(id: i64) -> bool {
+    PeerId::from_bot_api_dialog_id(id).is_some()
 }
 
 #[cfg(test)]
@@ -425,12 +508,47 @@ mod tests {
     }
 
     #[test]
-    fn accepts_group_ids_or_empty_field() {
-        assert_eq!(parse_group(" -42 "), Some(Some(-42)));
-        assert_eq!(parse_group("-1001234567890"), Some(Some(-1001234567890)));
-        assert_eq!(parse_group(""), Some(None));
-        for invalid in ["42", "0", "-1000000000000", "-9223372036854775808", "oops"] {
-            assert_eq!(parse_group(invalid), None);
+    fn sends_only_current_saved_group_and_message() {
+        let form = SendForm {
+            group_id: -42,
+            message_text: "test".into(),
+        };
+        assert!(check_message_to_send(Some(-42), "test", &form).is_ok());
+        assert_eq!(
+            check_message_to_send(None, "test", &form).unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            check_message_to_send(Some(-42), "  ", &form).unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            check_message_to_send(Some(-43), "test", &form)
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            check_message_to_send(Some(-42), "changed", &form)
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[test]
+    fn accepts_group_and_user_ids_or_empty_field() {
+        assert_eq!(parse_chat_id(" -42 "), Some(Some(-42)));
+        assert_eq!(parse_chat_id("-1001234567890"), Some(Some(-1001234567890)));
+        assert_eq!(parse_chat_id("8843614948"), Some(Some(8843614948)));
+        assert_eq!(parse_chat_id(""), Some(None));
+        for invalid in ["0", "-1000000000000", "-9223372036854775808", "oops"] {
+            assert_eq!(parse_chat_id(invalid), None);
         }
+        let form = SendForm {
+            group_id: 8843614948,
+            message_text: "test".into(),
+        };
+        assert!(check_message_to_send(Some(8843614948), "test", &form).is_ok());
     }
 }
