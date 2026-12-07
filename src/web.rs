@@ -1,9 +1,11 @@
-use std::sync::Arc;
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{DefaultBodyLimit, Multipart, Path, Request, State, multipart::MultipartError},
+    extract::{
+        DefaultBodyLimit, Multipart, Path, Query, Request, State, multipart::MultipartError,
+    },
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -12,15 +14,17 @@ use axum::{
 use grammers_session::types::PeerId;
 use hermes_tdata::TDesktop;
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::Semaphore};
-use tokio_postgres::Client;
+use tokio::net::TcpListener;
+use tokio_postgres::{Client, Row};
 use tower_http::services::ServeDir;
 
 use crate::{
+    delivery_log,
     session::{
         ACCOUNT_PROFILE_END, ACCOUNT_PROFILE_PREFIX, SharedSession, account_profile, import_account,
     },
     telegram::{account_user, send_chat_message},
+    worker::{Schedule, WorkerStatus, Workers},
 };
 
 const ADDRESS: &str = "127.0.0.1:8080";
@@ -30,12 +34,12 @@ const INVALID_CHAT: &str = "Введи отрицательный ID групп�
 
 type ApiError = (StatusCode, &'static str);
 
-pub async fn run_web_panel(db: Client, api_id: i32) -> Result<()> {
+pub async fn run_web_panel(db: Client, api_id: i32, listen: SocketAddr) -> Result<()> {
     let index: Arc<str> = tokio::fs::read_to_string("frontend/dist/index.html")
         .await
         .context("run npm --prefix frontend ci and npm --prefix frontend run build from the project root")?
         .into();
-    let listener = TcpListener::bind(ADDRESS)
+    let listener = TcpListener::bind(listen)
         .await
         .context("binding web panel")?;
     println!("Web panel: {ORIGIN}");
@@ -45,7 +49,14 @@ pub async fn run_web_panel(db: Client, api_id: i32) -> Result<()> {
             .route("/", get(move || async move { Html(index.to_string()) }))
             .nest_service("/assets", ServeDir::new("frontend/dist/assets"))
             .route("/api/workers", get(list_workers))
+            .route("/api/worker-statuses", get(worker_statuses))
+            .route(
+                "/api/workers/{id}/start",
+                post(start_worker).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route("/api/workers/{id}/stop", post(stop_worker))
             .route("/api/workers/{id}", get(worker_details))
+            .route("/api/workers/{id}/logs", get(worker_logs))
             .route(
                 "/api/workers/{id}/settings",
                 post(save).layer(DefaultBodyLimit::max(64 * 1024)),
@@ -60,7 +71,7 @@ pub async fn run_web_panel(db: Client, api_id: i32) -> Result<()> {
                 post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .layer(Extension(api_id))
-            .layer(Extension(Arc::new(Semaphore::new(1))))
+            .layer(Extension(Arc::new(Workers::default())))
             .layer(middleware::from_fn(local_request))
             .with_state(Arc::new(db)),
     )
@@ -119,6 +130,34 @@ async fn list_workers(State(db): State<Arc<Client>>) -> Result<Json<Vec<String>>
             })
             .collect(),
     ))
+}
+
+async fn worker_statuses(
+    Extension(workers): Extension<Arc<Workers>>,
+) -> Json<HashMap<i64, WorkerStatus>> {
+    Json(workers.statuses())
+}
+
+#[derive(Deserialize)]
+struct LogCursor {
+    before: Option<i64>,
+}
+
+async fn worker_logs(
+    State(db): State<Arc<Client>>,
+    Path(id): Path<i64>,
+    Query(cursor): Query<LogCursor>,
+) -> Result<Json<delivery_log::Page>, ApiError> {
+    let profile = account_profile(id);
+    delivery_log::list(&db, profile.as_bytes(), cursor.before)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось загрузить журнал отправок.",
+            )
+        })
 }
 
 #[derive(Serialize)]
@@ -184,6 +223,7 @@ struct AccountForm {
 
 async fn save(
     State(db): State<Arc<Client>>,
+    Extension(workers): Extension<Arc<Workers>>,
     Path(id): Path<i64>,
     Form(form): Form<AccountForm>,
 ) -> Result<StatusCode, ApiError> {
@@ -204,8 +244,8 @@ async fn save(
         "Интервал должен быть положительным целым числом и не превышать 2147483647 минут после пересчёта.",
     ))?;
     let profile = account_profile(id);
-    let changed = db
-        .execute(
+    let row = db
+        .query_opt(
             include_str!("../sql/workers/save_settings.sql"),
             &[
                 &profile.as_bytes(),
@@ -222,10 +262,9 @@ async fn save(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Не удалось сохранить настройки.",
             )
-        })?;
-    if changed == 0 {
-        return Err((StatusCode::NOT_FOUND, "Аккаунт не найден."));
-    }
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Аккаунт не найден."))?;
+    workers.configure(id, Delivery::from(row).into_schedule());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -243,46 +282,33 @@ struct SentMessage {
 async fn send_now(
     State(db): State<Arc<Client>>,
     Extension(api_id): Extension<i32>,
-    Extension(sending): Extension<Arc<Semaphore>>,
+    Extension(workers): Extension<Arc<Workers>>,
     Path(id): Path<i64>,
     Form(form): Form<SendForm>,
 ) -> Response {
-    let _permit = match sending.try_acquire() {
+    let _permit = match workers.sending.try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
             return (StatusCode::CONFLICT, "Другая отправка ещё не завершилась.").into_response();
         }
     };
-    let profile = account_profile(id);
-    let row = match db
-        .query_opt(
-            include_str!("../sql/workers/message_to_send.sql"),
-            &[&profile.as_bytes()],
-        )
-        .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, "Аккаунт не найден.").into_response(),
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Не удалось загрузить параметры отправки.",
-            )
-                .into_response();
-        }
+    let delivery = match load_delivery(&db, id).await {
+        Ok(delivery) => delivery,
+        Err(error) => return error.into_response(),
     };
-    let chat: Option<i64> = row.get(0);
-    let text: &str = row.get(1);
-    if let Err(error) = check_message_to_send(chat, text, &form) {
+    if let Err(error) = check_message_to_send(delivery.chat, &delivery.text, &form) {
         return error.into_response();
     }
-    let session = match SharedSession::open_account_on(db, id).await {
-        Ok(session) => session,
-        Err(_) => {
-            return (StatusCode::CONFLICT, "Не удалось открыть сессию воркера.").into_response();
-        }
-    };
-    match send_chat_message(session, api_id, id, form.group_id, text).await {
+    let profile = account_profile(id);
+    match delivery_log::record(
+        &db,
+        profile.as_bytes(),
+        form.group_id,
+        false,
+        dispatch(Arc::clone(&db), api_id, id, form.group_id, &delivery.text),
+    )
+    .await
+    {
         Ok(message_id) => Json(SentMessage { message_id }).into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
     }
@@ -302,6 +328,120 @@ fn check_message_to_send(chat: Option<i64>, text: &str, form: &SendForm) -> Resu
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Delivery {
+    #[serde(rename = "group_id")]
+    chat: Option<i64>,
+    #[serde(rename = "message_text")]
+    text: String,
+    interval_minutes: Option<i32>,
+}
+
+impl From<Row> for Delivery {
+    fn from(row: Row) -> Self {
+        Self {
+            chat: row.get(0),
+            text: row.get(1),
+            interval_minutes: row.get(2),
+        }
+    }
+}
+
+impl Delivery {
+    fn into_schedule(self) -> Option<Schedule> {
+        let chat = self.chat.filter(|id| valid_chat_id(*id))?;
+        let minutes = self.interval_minutes.filter(|minutes| *minutes > 0)? as u64;
+        if self.text.trim().is_empty() || !valid_message(&self.text) {
+            return None;
+        }
+        Some(Schedule {
+            chat,
+            text: self.text,
+            delay: Duration::from_secs(minutes * 60),
+        })
+    }
+}
+
+async fn load_delivery(db: &Client, id: i64) -> Result<Delivery, ApiError> {
+    let profile = account_profile(id);
+    let row = db
+        .query_opt(
+            include_str!("../sql/workers/message_to_send.sql"),
+            &[&profile.as_bytes()],
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось загрузить параметры отправки.",
+            )
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Аккаунт не найден."))?;
+    Ok(row.into())
+}
+
+async fn dispatch(
+    db: Arc<Client>,
+    api_id: i32,
+    id: i64,
+    chat: i64,
+    text: &str,
+) -> anyhow::Result<i32> {
+    let session = SharedSession::open_account_on(db, id)
+        .await
+        .context("Не удалось открыть сессию воркера.")?;
+    send_chat_message(session, api_id, id, chat, text).await
+}
+
+async fn start_worker(
+    State(db): State<Arc<Client>>,
+    Extension(api_id): Extension<i32>,
+    Extension(workers): Extension<Arc<Workers>>,
+    Path(id): Path<i64>,
+    Form(confirmed): Form<Delivery>,
+) -> Result<Json<WorkerStatus>, ApiError> {
+    let delivery = load_delivery(&db, id).await?;
+    if delivery != confirmed {
+        return Err((
+            StatusCode::CONFLICT,
+            "Настройки изменились. Обнови страницу перед запуском.",
+        ));
+    }
+    let status = workers
+        .start(id, delivery.into_schedule(), move |schedule| {
+            let db = Arc::clone(&db);
+            async move {
+                let profile = account_profile(id);
+                delivery_log::record(&db, profile.as_bytes(), schedule.chat, true, async {
+                    let current = load_delivery(&db, id)
+                        .await
+                        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+                    anyhow::ensure!(
+                        current.into_schedule().as_ref() == Some(&schedule),
+                        "Настройки изменились перед отправкой. Проверь их перед повторным запуском."
+                    );
+                    dispatch(Arc::clone(&db), api_id, id, schedule.chat, &schedule.text).await
+                })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            }
+        })
+        .ok_or((
+            StatusCode::CONFLICT,
+            "Воркер уже запущен или ещё останавливается.",
+        ))?;
+    Ok(Json(status))
+}
+
+async fn stop_worker(
+    Extension(workers): Extension<Arc<Workers>>,
+    Path(id): Path<i64>,
+) -> StatusCode {
+    workers.stop(id);
+    StatusCode::NO_CONTENT
 }
 
 async fn refresh_profile(
@@ -534,6 +674,26 @@ mod tests {
                 .0,
             StatusCode::CONFLICT
         );
+    }
+
+    #[test]
+    fn schedule_requires_all_three_parameters() {
+        let delivery = |chat, text: &str, interval_minutes| Delivery {
+            chat,
+            text: text.into(),
+            interval_minutes,
+        };
+        assert_eq!(
+            delivery(Some(-42), "test", Some(5)).into_schedule(),
+            Some(Schedule {
+                chat: -42,
+                text: "test".into(),
+                delay: Duration::from_secs(300),
+            })
+        );
+        assert!(delivery(None, "test", Some(5)).into_schedule().is_none());
+        assert!(delivery(Some(-42), "  ", Some(5)).into_schedule().is_none());
+        assert!(delivery(Some(-42), "test", None).into_schedule().is_none());
     }
 
     #[test]

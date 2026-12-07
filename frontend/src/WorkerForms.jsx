@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
+import { DeliveryLog } from './DeliveryLog.jsx';
+import { workerStatus } from './workerStatus.js';
 
 export function WorkerCreate({ onCreated }) {
   const [files, setFiles] = useState([]);
@@ -64,8 +66,13 @@ function PagePath({ label }) {
   </div>;
 }
 
-export function WorkerPage({ id, feedback, attemptedProfiles }) {
+const workerTabs = [['account', 'Аккаунт'], ['logs', 'Логи']];
+
+export function WorkerPage({ id, feedback, attemptedProfiles, status, onStatus }) {
+  const { color, label } = workerStatus(status);
   const [details, setDetails] = useState(null);
+  const [tab, setTab] = useState('account');
+  const [logRevision, setLogRevision] = useState(0);
   const [error, setError] = useState('');
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
@@ -114,25 +121,45 @@ export function WorkerPage({ id, feedback, attemptedProfiles }) {
     };
   }, [id, attemptedProfiles]);
 
+  function navigateTabs(event) {
+    const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'));
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    const next = { ArrowLeft: tabs[(index - 1 + tabs.length) % tabs.length], ArrowRight: tabs[(index + 1) % tabs.length], Home: tabs[0], End: tabs.at(-1) }[event.key];
+    if (next) {
+      event.preventDefault();
+      next.focus();
+    }
+  }
+
   return <>
     <header className="page-header">
       <PagePath label="Настройки рассылки" />
-      <div className="page-title"><h1>Воркер <span className="worker-id">#{id}</span></h1><span className="badge worker-state worker-state--off">Выключен</span></div>
-      <p>Сохранение настроек не запускает рассылку.</p>
+      <div className="page-title"><h1>Воркер <span className="worker-id">#{id}</span></h1><span className={`badge worker-state worker-state--${color}`}>{label}</span></div>
     </header>
     {details ? <>
-      <section className="surface card profile-card" aria-labelledby="profile-title">
-        <header className="section-header">
-          <div>
-            <h2 id="profile-title">Данные профиля</h2>
-            {loadingProfile && <p role="status">Загружаем профиль…</p>}
-            {profileError && <p className="form-error" role="status">{profileError}</p>}
-          </div>
-          <button className="button quiet" type="button" disabled={loadingProfile} onClick={refreshProfile}>Обновить профиль</button>
-        </header>
-        <ProfileFields id={id} profile={profile} />
-      </section>
-      <Settings id={id} details={details} initialFeedback={feedback} />
+      <div className="worker-tabs" role="tablist" aria-label="Карточка воркера" onKeyDown={navigateTabs}>
+        {workerTabs.map(([key, title]) => <button key={key} type="button" role="tab" id={`tab-${key}`} aria-controls={`panel-${key}`}
+          aria-selected={tab === key} tabIndex={tab === key ? 0 : -1} onClick={() => setTab(key)}>{title}</button>)}
+      </div>
+      <div role="tabpanel" id="panel-account" aria-labelledby="tab-account" tabIndex={0} hidden={tab !== 'account'}>
+        <section className="surface card profile-card" aria-labelledby="profile-title">
+          <header className="section-header">
+            <div>
+              <h2 id="profile-title">Данные профиля</h2>
+              {loadingProfile && <p role="status">Загружаем профиль…</p>}
+              {profileError && <p className="form-error" role="status">{profileError}</p>}
+            </div>
+            <button className="button quiet" type="button" disabled={loadingProfile} onClick={refreshProfile}>Обновить профиль</button>
+          </header>
+          <ProfileFields id={id} profile={profile} />
+        </section>
+        <Settings id={id} details={details} initialFeedback={feedback} status={status} onStatus={onStatus}
+          onSendComplete={() => setLogRevision(value => value + 1)} />
+      </div>
+      <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabIndex={0} hidden={tab !== 'logs'}>
+        {tab === 'logs' && <DeliveryLog id={id} revision={logRevision} />}
+      </div>
     </> : <p role="status" className={error ? 'form-error' : 'runtime-note'}>{error || 'Загружаем настройки…'}</p>}
   </>;
 }
@@ -154,26 +181,33 @@ function ProfileFields({ id, profile }) {
   </dl>;
 }
 
-function Settings({ id, details, initialFeedback }) {
+function Settings({ id, details, initialFeedback, status, onStatus, onSendComplete }) {
   const [group, setGroup] = useState(details.group_id ?? '');
   const [message, setMessage] = useState(details.message_text);
   const [unit, setUnit] = useState(details.interval_unit);
   const [interval, setInterval] = useState(details.interval_minutes == null ? '' : String(details.interval_minutes / details.interval_unit));
-  const [saved, setSaved] = useState({ group, message });
+  const intervalMinutes = interval === '' ? null : Number(interval) * unit;
+  const [saved, setSaved] = useState({ group, message, intervalMinutes });
   const [feedback, setFeedback] = useState(initialFeedback);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [sending, setSending] = useState(false);
-  const canSend = Boolean(saved.group && saved.message.trim() && saved.group === group && saved.message === message);
+  const [workerAction, setWorkerAction] = useState(false);
+  const running = ['idle', 'active', 'stopping'].includes(status?.state);
+  const sameMessage = saved.group === group && saved.message === message;
+  const unchanged = sameMessage && saved.intervalMinutes === intervalMinutes;
+  const canSend = Boolean(sameMessage && saved.group && saved.message.trim());
+  const hasSchedule = Boolean(saved.group && saved.message.trim() && saved.intervalMinutes > 0);
 
   async function submit(event) {
     event.preventDefault();
+    if (running && !unchanged && group && message.trim() && intervalMinutes > 0 && !window.confirm(`Применить новые параметры к запущенному воркеру? Отправка в чат ${group} начнётся через ${intervalMinutes} мин.`)) return;
     setPending(true);
     setError('');
     setFeedback('');
     try {
       await api(`/workers/${id}/settings`, { method: 'POST', body: new URLSearchParams(new FormData(event.currentTarget)) });
-      setSaved({ group, message: message.replace(/\r\n/g, '\n') });
+      setSaved({ group, message: message.replace(/\r\n/g, '\n'), intervalMinutes });
       setFeedback('Настройки сохранены.');
     } catch (error) {
       setError(error.message);
@@ -196,6 +230,27 @@ function Settings({ id, details, initialFeedback }) {
       setError(error instanceof TypeError ? 'Связь с панелью прервалась. Проверь чат перед повтором.' : error.message);
     } finally {
       setSending(false);
+      onSendComplete();
+    }
+  }
+
+  async function toggleWorker() {
+    if (workerAction || status?.state === 'stopping') return;
+    if (!running && !unchanged) return;
+    if (!running && hasSchedule && !window.confirm(`Запустить регулярную отправку в чат ${saved.group}? Первое сообщение уйдёт через ${saved.intervalMinutes} мин.`)) return;
+    setWorkerAction(true);
+    setError('');
+    setFeedback('');
+    try {
+      const body = running ? undefined : new URLSearchParams({ message_text: saved.message });
+      if (body && saved.group) body.set('group_id', saved.group);
+      if (body && saved.intervalMinutes != null) body.set('interval_minutes', saved.intervalMinutes);
+      const result = await api(`/workers/${id}/${running ? 'stop' : 'start'}`, { method: 'POST', body });
+      onStatus(running ? 'stopping' : result.state);
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setWorkerAction(false);
     }
   }
 
@@ -225,14 +280,19 @@ function Settings({ id, details, initialFeedback }) {
             <option value="1440">Дни</option>
           </select>
         </div>
-        <small id="interval-hint">Целое число от 1. Пустое поле оставляет интервал незаданным.</small>
+        <small id="interval-hint">После запуска или изменения параметров воркер сначала ждёт этот интервал. Для разовой отправки интервал не нужен.</small>
       </div>
       <footer className="form-actions">
         <button className="button" type="submit" disabled={pending || sending}>{pending ? 'Сохраняем…' : 'Сохранить настройки'}</button>
         <button className="button quiet" type="button" disabled={!canSend || pending || sending} onClick={sendNow} aria-describedby="send-hint">{sending ? 'Отправляем…' : 'Отправить сейчас'}</button>
+        <button className="button quiet" type="button" disabled={workerAction || status?.state === 'stopping' || (!running && (!unchanged || pending || sending))} onClick={toggleWorker} aria-describedby="schedule-hint">
+          {status?.state === 'stopping' ? 'Останавливается…' : running ? 'Остановить воркер' : 'Запустить воркер'}
+        </button>
         <span className={error ? 'form-error' : 'feedback'} role="status">{error || feedback}</span>
       </footer>
-      <small id="send-hint">{canSend ? 'Для отправки другому человеку у воркера уже должен быть с ним диалог.' : 'Сначала сохрани ID чата и непустой текст.'}</small>
+      <small id="send-hint">{canSend ? 'Для ЛС у воркера уже должен быть диалог с получателем, кроме «Избранного».' : 'Сначала сохрани ID чата и непустой текст.'}</small>
+      <small id="schedule-hint">{status?.state === 'idle' ? 'Воркер включён, но не отправляет: задай чат, текст и интервал.' : 'Без чата, текста или интервала запущенный воркер не отправляет сообщения.'}</small>
+      {status?.state === 'error' && <p className="form-error" role="status">Воркер остановлен: {status.message}</p>}
     </form>
   </section>;
 }

@@ -6,4 +6,5 @@ ON CONFLICT (profile) DO UPDATE SET
     group_id = EXCLUDED.group_id,
     message_text = EXCLUDED.message_text,
     interval_minutes = CASE WHEN $6 THEN EXCLUDED.interval_minutes ELSE bot_account_settings.interval_minutes END,
-    interval_unit = CASE WHEN $6 THEN EXCLUDED.interval_unit ELSE bot_account_settings.interval_unit END;
+    interval_unit = CASE WHEN $6 THEN EXCLUDED.interval_unit ELSE bot_account_settings.interval_unit END
+RETURNING group_id, message_text, interval_minutes;

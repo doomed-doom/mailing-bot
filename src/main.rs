@@ -16,5 +16,5 @@ async fn main() -> Result<()> {
     let imported = import_sessions(&desktops, &mut db).await?;
     println!("Imported {imported} new Telegram sessions");
 
-    run_web_panel(db, runtime.api_id).await
+    run_web_panel(db, runtime.api_id, cli.listen).await
 }

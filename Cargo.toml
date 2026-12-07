@@ -10,6 +10,7 @@ axum = { version = "0.8", default-features = false, features = [
   "http1",
   "json",
   "multipart",
+  "query",
   "tokio",
 ] }
 glass_pumpkin = "=2.0.0-rc0"
@@ -17,7 +18,7 @@ clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
 grammers-client = { version = "0.10" }
 grammers-mtsender = "0.10"
-grammers-session = { version = "0.10", features = ["serde"] }
+grammers-session = { version = "0.10", default-features = false, features = ["serde"] }
 hermes-tdata = "0.2.1"
 refinery = { version = "0.10", default-features = false, features = [
   "tokio-postgres",

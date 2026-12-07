@@ -1,4 +1,29 @@
 services:
+  app:
+    build: .
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      api_id: ${api_id:-}
+      api_hash: ${api_hash:-}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://admin:${POSTGRES_PASSWORD}@postgres:5432/mailing_bot}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./tdata:/app/tdata:ro
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/api/workers"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
   postgres:
     container_name: postgres
     image: postgres:17-alpine
@@ -11,7 +36,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "mailing_bot", "-d", "mailing_bot"]
+      test: ["CMD", "pg_isready", "-U", "admin", "-d", "mailing_bot"]
       interval: 2s
       timeout: 2s
       retries: 15

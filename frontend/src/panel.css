@@ -80,6 +80,8 @@ h2 { font-size: 1.125rem; line-height: 1.3; }
 .worker-tile::before, .worker-slot::before { content: ""; width: 1.625rem; height: 1.625rem; border: 1px solid var(--control-line); border-radius: .3rem; }
 .worker-slot::before { background: var(--field); border-color: var(--line); }
 .worker-tile--off::before { background: #77343f; border-color: var(--danger); }
+.worker-tile--idle::before { background: #596679; border-color: var(--idle); }
+.worker-tile--active::before { background: #2a7158; border-color: var(--accent); }
 .worker-tile:hover { background: var(--hover); }
 .worker-tile:hover::before, .worker-tile:focus-visible::before { border-color: #fff; }
 .worker-state { display: inline-flex; align-items: center; gap: .4rem; font-size: .8125rem; }
@@ -113,6 +115,19 @@ textarea { resize: vertical; min-height: 7rem; }
 .form-actions { justify-content: flex-start; border-top: 1px solid var(--line); padding-top: 1rem; }
 .feedback { color: var(--accent); font-size: .875rem; }
 .form-error { color: var(--danger); font-size: .875rem; }
+.worker-tabs { display: flex; flex-wrap: wrap; gap: .5rem; border-bottom: 1px solid var(--line); margin-bottom: 1rem; }
+.worker-tabs button { min-height: 2.75rem; padding: .5rem .85rem; border: 0; border-bottom: 2px solid transparent; border-radius: .5rem .5rem 0 0; background: transparent; color: var(--muted); font-weight: 650; }
+.worker-tabs button:hover { background: var(--hover); color: inherit; }
+.worker-tabs button[aria-selected="true"] { background: var(--surface); color: var(--accent); border-bottom-color: var(--accent); }
+.delivery-log-body { padding: .5rem 1.25rem 1rem; }
+.delivery-entries { list-style: none; margin: 0; padding: 0; }
+.delivery-entries li { padding: .75rem 0; overflow-wrap: anywhere; }
+.delivery-entries li + li { border-top: 1px solid var(--line); }
+.delivery-heading, .delivery-nav { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.delivery-heading { justify-content: space-between; }
+.delivery-meta, .delivery-heading time { color: var(--muted); font-size: .8125rem; }
+.delivery-meta, .delivery-entries .form-error { margin-top: .25rem; }
+.delivery-nav { margin-top: .75rem; }
 .profile-card { margin-bottom: 1rem; }
 .profile-card .section-header { overflow-wrap: anywhere; }
 .profile-card .form-error { color: var(--danger); }
