@@ -3,7 +3,7 @@ import { api } from './api.js';
 
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'medium' });
 
-export function DeliveryLog({ id, revision }) {
+export function DeliveryLog({ id }) {
   const [before, setBefore] = useState(null);
   const [page, setPage] = useState(null);
   const [error, setError] = useState('');
@@ -27,7 +27,7 @@ export function DeliveryLog({ id, revision }) {
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [id, before, revision]);
+  }, [id, before]);
 
   const current = page?.before === before ? page : null;
   return <section className="surface delivery-log" aria-labelledby="delivery-log-title">

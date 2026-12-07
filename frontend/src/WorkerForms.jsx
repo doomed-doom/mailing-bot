@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 import { DeliveryLog } from './DeliveryLog.jsx';
+import { ChatField } from './GroupLinkCheck.jsx';
 import { workerStatus } from './workerStatus.js';
 
-export function WorkerCreate({ onCreated }) {
+export function WorkerCreate({ onCreated, workerUrl }) {
   const [files, setFiles] = useState([]);
+  const [existingId, setExistingId] = useState(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
 
@@ -16,17 +18,22 @@ export function WorkerCreate({ onCreated }) {
       ? 'В корне нет файла ключа. Выбери саму папку tdata.' : '';
     event.target.setCustomValidity(message);
     setError(message);
+    setExistingId(null);
     setFiles(sessionFiles);
   }
 
   async function submit(event) {
     event.preventDefault();
+    if (pending) return;
     setPending(true);
     setError('');
+    setExistingId(null);
     try {
       const body = new FormData();
       for (const file of files) body.append('tdata', file, file.name);
-      onCreated(await api('/workers/import', { method: 'POST', body }));
+      const result = await api('/workers/import', { method: 'POST', body });
+      if (!result.imported) setExistingId(result.id);
+      onCreated(result);
     } catch (error) {
       setError(error.message);
     } finally {
@@ -47,8 +54,15 @@ export function WorkerCreate({ onCreated }) {
       <form className="settings-form" onSubmit={submit}>
         <div className="field">
           <label htmlFor="tdata-folder">Папка Telegram Desktop</label>
-          <input id="tdata-folder" type="file" webkitdirectory="" multiple required aria-describedby="tdata-hint tdata-status" aria-invalid={Boolean(error)} onChange={selectFiles} />
+          <input id="tdata-folder" type="file" webkitdirectory="" multiple required disabled={pending} aria-describedby="tdata-hint tdata-status" aria-invalid={Boolean(error)} onChange={selectFiles} />
           <p id="tdata-status" className="form-error" role="status" hidden={!error}>{error}</p>
+          <div className={existingId ? 'import-notice' : undefined}>
+            <div role="status">{existingId && <>
+              <strong>Воркер <span className="worker-id">#{existingId}</span> уже существует</strong>
+              <p>Этот аккаунт уже добавлен. Сессия и настройки не изменились.</p>
+            </>}</div>
+            {existingId && <a className="button quiet" href={workerUrl(existingId)} data-panel-link>Открыть воркера</a>}
+          </div>
         </div>
         <footer className="form-actions">
           <button className="button" type="submit" disabled={pending}>{pending ? 'Импортируем…' : 'Создать воркера'}</button>
@@ -68,11 +82,10 @@ function PagePath({ label }) {
 
 const workerTabs = [['account', 'Аккаунт'], ['logs', 'Логи']];
 
-export function WorkerPage({ id, feedback, attemptedProfiles, status, onStatus }) {
+export function WorkerPage({ id, feedback, attemptedProfiles, status, onStatus, onDeleted }) {
   const { color, label } = workerStatus(status);
   const [details, setDetails] = useState(null);
   const [tab, setTab] = useState('account');
-  const [logRevision, setLogRevision] = useState(0);
   const [error, setError] = useState('');
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
@@ -152,19 +165,26 @@ export function WorkerPage({ id, feedback, attemptedProfiles, status, onStatus }
             </div>
             <button className="button quiet" type="button" disabled={loadingProfile} onClick={refreshProfile}>Обновить профиль</button>
           </header>
-          <ProfileFields id={id} profile={profile} />
+          <ProfileFields id={id} profile={profile} chat={details.group_id} groupStatus={details.group_status} workerState={status?.state} />
         </section>
         <Settings id={id} details={details} initialFeedback={feedback} status={status} onStatus={onStatus}
-          onSendComplete={() => setLogRevision(value => value + 1)} />
+          onDeleted={onDeleted}
+          onChatSaved={group_id => setDetails(details => ({ ...details, group_id }))}
+          onGroupStatus={group_status => setDetails(details => ({ ...details, group_status }))} />
       </div>
       <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabIndex={0} hidden={tab !== 'logs'}>
-        {tab === 'logs' && <DeliveryLog id={id} revision={logRevision} />}
+        {tab === 'logs' && <DeliveryLog id={id} />}
       </div>
     </> : <p role="status" className={error ? 'form-error' : 'runtime-note'}>{error || 'Загружаем настройки…'}</p>}
   </>;
 }
 
-function ProfileFields({ id, profile }) {
+function ProfileFields({ id, profile, chat, groupStatus, workerState }) {
+  const status = workerState === 'error' || groupStatus?.state === 'error' ? 'Ошибка'
+    : groupStatus?.state === 'pending' ? 'Ожидает подтверждения'
+    : groupStatus?.state === 'approval_required' ? 'Требуется подтверждение'
+    : groupStatus?.state === 'not_member' ? 'Воркер не в группе'
+    : chat ? 'Всё хорошо' : 'Чат не привязан';
   const fields = [
     ...(profile?.first_name == null && profile?.name
       ? [['Имя и фамилия', profile.name]]
@@ -172,42 +192,56 @@ function ProfileFields({ id, profile }) {
     ['ID Telegram', id],
     ['Имя пользователя', profile?.username && `@${profile.username}`],
     ['Телефон', profile?.phone && `+${profile.phone.replace(/^\++/, '')}`],
+    ['ID привязанного чата', chat],
+    ['Статус', status],
   ];
   return <dl className="profile-fields">
     {fields.map(([label, value]) => <div key={label}>
       <dt>{label}</dt>
-      <dd>{value || 'Не указано'}</dd>
+      <dd>{value || 'Не указано'}{label === 'Статус' && groupStatus?.error && <small className="status-note">{groupStatus.error}</small>}</dd>
     </div>)}
   </dl>;
 }
 
-function Settings({ id, details, initialFeedback, status, onStatus, onSendComplete }) {
+function Settings({ id, details, initialFeedback, status, onStatus, onDeleted, onChatSaved, onGroupStatus }) {
   const [group, setGroup] = useState(details.group_id ?? '');
   const [message, setMessage] = useState(details.message_text);
   const [unit, setUnit] = useState(details.interval_unit);
   const [interval, setInterval] = useState(details.interval_minutes == null ? '' : String(details.interval_minutes / details.interval_unit));
   const intervalMinutes = interval === '' ? null : Number(interval) * unit;
-  const [saved, setSaved] = useState({ group, message, intervalMinutes });
+  const [sendImmediately, setSendImmediately] = useState(details.send_immediately ?? false);
+  const [saved, setSaved] = useState({ group, message, intervalMinutes, sendImmediately });
   const [feedback, setFeedback] = useState(initialFeedback);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [workerAction, setWorkerAction] = useState(false);
+  const [checkingChat, setCheckingChat] = useState(false);
+  const chatValue = group.trim();
+  const canSaveChat = !chatValue || /^-?[0-9]+$/.test(chatValue);
   const running = ['idle', 'active', 'stopping'].includes(status?.state);
   const sameMessage = saved.group === group && saved.message === message;
-  const unchanged = sameMessage && saved.intervalMinutes === intervalMinutes;
-  const canSend = Boolean(sameMessage && saved.group && saved.message.trim());
+  const sameSchedule = sameMessage && saved.intervalMinutes === intervalMinutes;
+  const unchanged = sameSchedule && saved.sendImmediately === sendImmediately;
   const hasSchedule = Boolean(saved.group && saved.message.trim() && saved.intervalMinutes > 0);
 
   async function submit(event) {
     event.preventDefault();
-    if (running && !unchanged && group && message.trim() && intervalMinutes > 0 && !window.confirm(`Применить новые параметры к запущенному воркеру? Отправка в чат ${group} начнётся через ${intervalMinutes} мин.`)) return;
+    if (!canSaveChat || checkingChat || deleting) return;
+    if (running && !sameSchedule && chatValue && message.trim() && intervalMinutes > 0 && !window.confirm(`Применить новые параметры к запущенному воркеру? Отправка в чат ${chatValue} начнётся через ${intervalMinutes} мин.`)) return;
+    const body = new URLSearchParams(new FormData(event.currentTarget));
+    body.set('group_id', chatValue);
+    body.set('send_immediately', String(sendImmediately));
     setPending(true);
     setError('');
     setFeedback('');
     try {
-      await api(`/workers/${id}/settings`, { method: 'POST', body: new URLSearchParams(new FormData(event.currentTarget)) });
-      setSaved({ group, message: message.replace(/\r\n/g, '\n'), intervalMinutes });
+      await api(`/workers/${id}/settings`, { method: 'POST', body });
+      const chat = chatValue ? BigInt(chatValue).toString() : '';
+      setGroup(chat);
+      setSaved({ group: chat, message: message.replace(/\r\n/g, '\n'), intervalMinutes, sendImmediately });
+      onChatSaved(chat || null);
       setFeedback('Настройки сохранены.');
     } catch (error) {
       setError(error.message);
@@ -216,33 +250,30 @@ function Settings({ id, details, initialFeedback, status, onStatus, onSendComple
     }
   }
 
-  async function sendNow() {
-    const recipient = saved.group === id ? 'в «Избранное»' : `в чат ${saved.group}`;
-    if (!canSend || pending || sending || !window.confirm(`Отправить сохранённое сообщение ${recipient}?`)) return;
-    setSending(true);
-    setError('');
-    setFeedback('');
+  async function removeWorker() {
+    if (deleting || !window.confirm(`Удалить воркера #${id}? Его сессия, настройки и логи будут удалены из панели. Аккаунт Telegram и файлы tdata останутся.`)) return;
+    setDeleting(true);
+    setDeleteError('');
     try {
-      const body = new URLSearchParams({ group_id: saved.group, message_text: saved.message });
-      const result = await api(`/workers/${id}/send`, { method: 'POST', body });
-      setFeedback(`Сообщение отправлено. ID: ${result.message_id}.`);
+      await api(`/workers/${id}/delete`, { method: 'POST' });
+      onDeleted(id);
     } catch (error) {
-      setError(error instanceof TypeError ? 'Связь с панелью прервалась. Проверь чат перед повтором.' : error.message);
+      setDeleteError(error.message);
     } finally {
-      setSending(false);
-      onSendComplete();
+      setDeleting(false);
     }
   }
 
   async function toggleWorker() {
-    if (workerAction || status?.state === 'stopping') return;
+    if (workerAction || deleting || status?.state === 'stopping') return;
     if (!running && !unchanged) return;
-    if (!running && hasSchedule && !window.confirm(`Запустить регулярную отправку в чат ${saved.group}? Первое сообщение уйдёт через ${saved.intervalMinutes} мин.`)) return;
+    const firstSend = saved.sendImmediately ? 'сразу после запуска.' : `через ${saved.intervalMinutes} мин.`;
+    if (!running && hasSchedule && !window.confirm(`Запустить регулярную отправку в чат ${saved.group}? Первое сообщение уйдёт ${firstSend}`)) return;
     setWorkerAction(true);
     setError('');
     setFeedback('');
     try {
-      const body = running ? undefined : new URLSearchParams({ message_text: saved.message });
+      const body = running ? undefined : new URLSearchParams({ message_text: saved.message, send_immediately: String(saved.sendImmediately) });
       if (body && saved.group) body.set('group_id', saved.group);
       if (body && saved.intervalMinutes != null) body.set('interval_minutes', saved.intervalMinutes);
       const result = await api(`/workers/${id}/${running ? 'stop' : 'start'}`, { method: 'POST', body });
@@ -260,11 +291,7 @@ function Settings({ id, details, initialFeedback, status, onStatus, onSendComple
       <span className="badge">{saved.group ? (saved.group === id ? 'Избранное' : `Чат ${saved.group}`) : 'Чат не привязан'}</span>
     </header>
     <form className="settings-form" onSubmit={submit}>
-      <div className="field">
-        <label htmlFor="group-id">ID чата Telegram</label>
-        <input id="group-id" name="group_id" value={group} onChange={event => setGroup(event.target.value)} placeholder="ID группы или пользователя" pattern="-?[0-9]+" maxLength={20} aria-describedby="group-hint" />
-        <small id="group-hint">ID группы отрицательный, ID пользователя положительный. Свой ID отправляет в «Избранное». Пустое поле снимает привязку.</small>
-      </div>
+      <ChatField id={id} value={group} onChange={setGroup} onGroupStatus={onGroupStatus} busy={pending || deleting} onBusy={setCheckingChat} />
       <div className="field">
         <label htmlFor="message-text">Текст сообщения</label>
         <textarea id="message-text" name="message_text" rows={6} maxLength={4096} value={message} onChange={event => setMessage(event.target.value)} aria-describedby="message-hint" />
@@ -280,19 +307,31 @@ function Settings({ id, details, initialFeedback, status, onStatus, onSendComple
             <option value="1440">Дни</option>
           </select>
         </div>
-        <small id="interval-hint">После запуска или изменения параметров воркер сначала ждёт этот интервал. Для разовой отправки интервал не нужен.</small>
+        <small id="interval-hint">Пауза между отправками. Если «Отправить сразу» выключено, это и пауза перед первым сообщением.</small>
+      </div>
+      <div className="field">
+        <label className="switch-label">
+          <input className="switch" type="checkbox" role="switch" checked={sendImmediately} onChange={event => setSendImmediately(event.target.checked)} aria-describedby="immediate-hint" />
+          Отправить сразу
+        </label>
+        <small id="immediate-hint">Первое сообщение уйдёт при следующем запуске настроенного воркера. Сохрани настройку перед запуском: простое сохранение ничего не отправляет.</small>
       </div>
       <footer className="form-actions">
-        <button className="button" type="submit" disabled={pending || sending}>{pending ? 'Сохраняем…' : 'Сохранить настройки'}</button>
-        <button className="button quiet" type="button" disabled={!canSend || pending || sending} onClick={sendNow} aria-describedby="send-hint">{sending ? 'Отправляем…' : 'Отправить сейчас'}</button>
-        <button className="button quiet" type="button" disabled={workerAction || status?.state === 'stopping' || (!running && (!unchanged || pending || sending))} onClick={toggleWorker} aria-describedby="schedule-hint">
+        <button className="button" type="submit" disabled={pending || deleting || checkingChat || !canSaveChat}>{pending ? 'Сохраняем…' : 'Сохранить настройки'}</button>
+        <button className="button quiet" type="button" disabled={workerAction || deleting || status?.state === 'stopping' || (!running && (!unchanged || pending || checkingChat))} onClick={toggleWorker} aria-describedby="schedule-hint">
           {status?.state === 'stopping' ? 'Останавливается…' : running ? 'Остановить воркер' : 'Запустить воркер'}
         </button>
         <span className={error ? 'form-error' : 'feedback'} role="status">{error || feedback}</span>
       </footer>
-      <small id="send-hint">{canSend ? 'Для ЛС у воркера уже должен быть диалог с получателем, кроме «Избранного».' : 'Сначала сохрани ID чата и непустой текст.'}</small>
       <small id="schedule-hint">{status?.state === 'idle' ? 'Воркер включён, но не отправляет: задай чат, текст и интервал.' : 'Без чата, текста или интервала запущенный воркер не отправляет сообщения.'}</small>
       {status?.state === 'error' && <p className="form-error" role="status">Воркер остановлен: {status.message}</p>}
     </form>
+    <div className="worker-delete">
+      <div><h3>Удаление воркера</h3><small id="delete-hint">Сессия, настройки и логи в панели будут удалены без восстановления.</small></div>
+      <button className="button danger" type="button" onClick={removeWorker} disabled={deleting || pending || workerAction || checkingChat} aria-describedby="delete-hint">
+        {deleting ? 'Удаляем…' : 'Удалить воркера'}
+      </button>
+      {deleteError && <p className="form-error" role="status">{deleteError}</p>}
+    </div>
   </section>;
 }

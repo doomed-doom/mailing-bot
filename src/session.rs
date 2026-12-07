@@ -20,7 +20,7 @@ pub async fn import_sessions(desktops: &[TDesktop], db: &mut Client) -> Result<u
     let transaction = db.transaction().await?;
     let mut imported = 0;
     for account in desktops.iter().flat_map(TDesktop::accounts) {
-        imported += import_account(&transaction, account).await?;
+        imported += import_account(&transaction, account, false).await?;
     }
     transaction.commit().await?;
     Ok(imported)
@@ -29,9 +29,16 @@ pub async fn import_sessions(desktops: &[TDesktop], db: &mut Client) -> Result<u
 pub(crate) async fn import_account(
     db: &impl tokio_postgres::GenericClient,
     account: &Account,
+    restore_deleted: bool,
 ) -> Result<u64> {
     let profile = account_profile(account.user_id());
-    insert_session(db, profile.as_bytes(), account.to_grammers_session_data()).await
+    insert_session(
+        db,
+        profile.as_bytes(),
+        account.to_grammers_session_data(),
+        restore_deleted,
+    )
+    .await
 }
 
 // A NUL byte keeps Telegram account keys separate from filesystem profile paths.
@@ -47,12 +54,13 @@ async fn insert_session(
     db: &impl tokio_postgres::GenericClient,
     profile: &[u8],
     data: SessionData,
+    restore_deleted: bool,
 ) -> Result<u64> {
     let state = serde_json::to_string(&State::from(data))?;
     Ok(db
         .execute(
             include_str!("../sql/sessions/insert.sql"),
-            &[&profile, &state],
+            &[&profile, &state, &restore_deleted],
         )
         .await?)
 }
@@ -119,7 +127,7 @@ impl SharedSession {
 
     async fn open_profile(db: Arc<Client>, profile: Vec<u8>, create: bool) -> Result<Self> {
         if create {
-            insert_session(db.as_ref(), &profile, SessionData::default()).await?;
+            insert_session(db.as_ref(), &profile, SessionData::default(), false).await?;
         }
         let row = db
             .query_opt(include_str!("../sql/sessions/get.sql"), &[&profile])
@@ -267,11 +275,13 @@ mod tests {
         data.dc_options.get_mut(&data.home_dc).unwrap().auth_key = Some([42; 256]);
         let imported_dc = data.home_dc;
         assert_eq!(
-            insert_session(db.as_ref(), b"tdata\0", data).await.unwrap(),
+            insert_session(db.as_ref(), b"tdata\0", data, false)
+                .await
+                .unwrap(),
             1
         );
         assert_eq!(
-            insert_session(db.as_ref(), b"tdata\0", SessionData::default())
+            insert_session(db.as_ref(), b"tdata\0", SessionData::default(), false)
                 .await
                 .unwrap(),
             0
@@ -280,6 +290,25 @@ mod tests {
             .await
             .unwrap();
         assert!(imported.dc_option(imported_dc).unwrap().unwrap().auth_key == Some([42; 256]));
+        let profile: &[u8] = b"tdata\0";
+        assert_eq!(
+            db.execute(include_str!("../sql/workers/delete.sql"), &[&profile])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            insert_session(db.as_ref(), profile, SessionData::default(), false)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            insert_session(db.as_ref(), profile, SessionData::default(), true)
+                .await
+                .unwrap(),
+            1
+        );
         let alice = SharedSession::open_profile(db.clone(), b"alice".to_vec(), true)
             .await
             .unwrap();

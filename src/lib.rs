@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod db;
 mod delivery_log;
+mod group_link;
 mod session;
 mod telegram;
 mod web;

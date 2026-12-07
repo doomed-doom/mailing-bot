@@ -74,8 +74,16 @@ function App() {
 
   function onCreated(result) {
     setWorkers(ids => [...new Set([...ids, result.id])].sort());
-    if (new URLSearchParams(window.location.search).get('create') === 'true') {
+    if (result.imported && new URLSearchParams(window.location.search).get('create') === 'true') {
       navigate(workerUrl(result.id), result);
+    }
+  }
+
+  function onDeleted(id) {
+    setWorkers(ids => ids.filter(worker => worker !== id));
+    attemptedProfiles.current.delete(id);
+    if (new URLSearchParams(window.location.search).get('worker') === id) {
+      navigate('/', { deleted: true });
     }
   }
 
@@ -86,10 +94,10 @@ function App() {
       <main id="worker-settings" tabIndex={-1} ref={main}>
         <div className="workspace">
           {selected ? /^\d+$/.test(selected) ? <WorkerPage key={selected} id={selected} attemptedProfiles={attemptedProfiles.current}
-            status={statuses[selected]} onStatus={state => setStatuses(current => ({ ...current, [selected]: { state } }))}
-            feedback={result?.id === selected ? (result.imported ? 'Воркер создан.' : 'Воркер уже существует. Настройки не изменены.') : ''} />
+            status={statuses[selected]} onStatus={state => setStatuses(current => ({ ...current, [selected]: { state } }))} onDeleted={onDeleted}
+            feedback={result?.id === selected ? 'Воркер создан.' : ''} />
             : <p className="form-error" role="status">Неверный ID воркера.</p>
-            : creating ? <WorkerCreate onCreated={onCreated} /> : <Overview workers={workers} status={listStatus} statuses={statuses} />}
+            : creating ? <WorkerCreate onCreated={onCreated} workerUrl={workerUrl} /> : <Overview workers={workers} status={listStatus} statuses={statuses} deleted={result?.deleted} />}
         </div>
       </main>
     </div>
@@ -131,13 +139,14 @@ function Sidebar({ workers, selected, creating, status, statuses, statusError })
   </aside>;
 }
 
-function Overview({ workers, status, statuses }) {
+function Overview({ workers, status, statuses, deleted }) {
   return <>
     <header className="page-header">
       <p className="eyebrow">Рабочая область</p>
       <div className="page-title"><h1>Обзор воркеров</h1><a className="button" href={createUrl} data-panel-link>Создать воркера</a></div>
       <p>Выбери аккаунт, чтобы настроить получателя и текст сообщения.</p>
     </header>
+    {deleted && <p className="feedback overview-notice" role="status">Воркер удалён.</p>}
     <section className="surface overview" aria-labelledby="overview-title">
       <header className="section-header">
         <div><h2 id="overview-title">Карта воркеров</h2><p>{status || (workers.length ? 'Каждая цветная ячейка — аккаунт Telegram.' : 'Пока нет аккаунтов. Для начала импортируй папку tdata.')}</p></div>
@@ -157,7 +166,7 @@ function Overview({ workers, status, statuses }) {
         <li className="worker-state worker-state--empty">Свободная ячейка</li>
       </ul>
     </section>
-    <p className="runtime-note">Запуск, остановка и разовая отправка доступны в карточке воркера.</p>
+    <p className="runtime-note">Запуск и остановка доступны в карточке воркера.</p>
   </>;
 }
 

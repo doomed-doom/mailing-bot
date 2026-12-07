@@ -20,6 +20,7 @@ use tower_http::services::ServeDir;
 
 use crate::{
     delivery_log,
+    group_link::{GroupAccess, GroupLink, group_access},
     session::{
         ACCOUNT_PROFILE_END, ACCOUNT_PROFILE_PREFIX, SharedSession, account_profile, import_account,
     },
@@ -55,6 +56,7 @@ pub async fn run_web_panel(db: Client, api_id: i32, listen: SocketAddr) -> Resul
                 post(start_worker).layer(DefaultBodyLimit::max(64 * 1024)),
             )
             .route("/api/workers/{id}/stop", post(stop_worker))
+            .route("/api/workers/{id}/delete", post(delete_worker))
             .route("/api/workers/{id}", get(worker_details))
             .route("/api/workers/{id}/logs", get(worker_logs))
             .route(
@@ -62,6 +64,10 @@ pub async fn run_web_panel(db: Client, api_id: i32, listen: SocketAddr) -> Resul
                 post(save).layer(DefaultBodyLimit::max(64 * 1024)),
             )
             .route("/api/workers/{id}/profile", post(refresh_profile))
+            .route(
+                "/api/workers/{id}/group-link",
+                post(check_group_link).layer(DefaultBodyLimit::max(2048)),
+            )
             .route(
                 "/api/workers/{id}/send",
                 post(send_now).layer(DefaultBodyLimit::max(64 * 1024)),
@@ -175,6 +181,8 @@ struct WorkerDetails {
     message_text: String,
     interval_minutes: Option<i32>,
     interval_unit: i32,
+    send_immediately: bool,
+    group_status: Option<GroupStatus>,
     profile: Option<Profile>,
 }
 
@@ -197,11 +205,17 @@ async fn worker_details(
         })?
         .ok_or((StatusCode::NOT_FOUND, "Аккаунт не найден."))?;
     let name: Option<String> = row.get(2);
+    let group_state: Option<String> = row.get(9);
     Ok(Json(WorkerDetails {
         group_id: row.get::<_, Option<i64>>(0).map(|id| id.to_string()),
         message_text: row.get(1),
         interval_minutes: row.get(7),
         interval_unit: row.get(8),
+        send_immediately: row.get(11),
+        group_status: group_state.map(|state| GroupStatus {
+            state,
+            error: row.get(10),
+        }),
         profile: name.map(|name| Profile {
             name,
             first_name: row.get(5),
@@ -219,6 +233,7 @@ struct AccountForm {
     interval_minutes: Option<String>,
     interval_value: Option<String>,
     interval_unit: Option<i32>,
+    send_immediately: Option<bool>,
 }
 
 async fn save(
@@ -254,6 +269,7 @@ async fn save(
                 &interval,
                 &unit,
                 &interval_value.is_some(),
+                &form.send_immediately,
             ],
         )
         .await
@@ -337,6 +353,8 @@ struct Delivery {
     #[serde(rename = "message_text")]
     text: String,
     interval_minutes: Option<i32>,
+    #[serde(default)]
+    send_immediately: bool,
 }
 
 impl From<Row> for Delivery {
@@ -345,6 +363,7 @@ impl From<Row> for Delivery {
             chat: row.get(0),
             text: row.get(1),
             interval_minutes: row.get(2),
+            send_immediately: row.get(3),
         }
     }
 }
@@ -402,6 +421,8 @@ async fn start_worker(
     Path(id): Path<i64>,
     Form(confirmed): Form<Delivery>,
 ) -> Result<Json<WorkerStatus>, ApiError> {
+    // shortcut: serialization with deletion uses the global send gate; split by worker if contention matters.
+    let _permit = workers.sending.try_acquire().map_err(|_| WORKER_BUSY)?;
     let delivery = load_delivery(&db, id).await?;
     if delivery != confirmed {
         return Err((
@@ -409,12 +430,17 @@ async fn start_worker(
             "Настройки изменились. Обнови страницу перед запуском.",
         ));
     }
+    let send_immediately = delivery.send_immediately;
     let status = workers
-        .start(id, delivery.into_schedule(), move |schedule| {
-            let db = Arc::clone(&db);
-            async move {
-                let profile = account_profile(id);
-                delivery_log::record(&db, profile.as_bytes(), schedule.chat, true, async {
+        .start(
+            id,
+            delivery.into_schedule(),
+            send_immediately,
+            move |schedule| {
+                let db = Arc::clone(&db);
+                async move {
+                    let profile = account_profile(id);
+                    delivery_log::record(&db, profile.as_bytes(), schedule.chat, true, async {
                     let current = load_delivery(&db, id)
                         .await
                         .map_err(|(_, message)| anyhow::anyhow!(message))?;
@@ -427,8 +453,9 @@ async fn start_worker(
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
-            }
-        })
+                }
+            },
+        )
         .ok_or((
             StatusCode::CONFLICT,
             "Воркер уже запущен или ещё останавливается.",
@@ -442,6 +469,125 @@ async fn stop_worker(
 ) -> StatusCode {
     workers.stop(id);
     StatusCode::NO_CONTENT
+}
+
+const WORKER_BUSY: ApiError = (
+    StatusCode::CONFLICT,
+    "Дождись завершения текущей операции и попробуй снова.",
+);
+
+async fn delete_worker(
+    State(db): State<Arc<Client>>,
+    Extension(workers): Extension<Arc<Workers>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let _permit = workers.sending.try_acquire().map_err(|_| WORKER_BUSY)?;
+    let profile = account_profile(id);
+    let changed = db
+        .execute(
+            include_str!("../sql/workers/delete.sql"),
+            &[&profile.as_bytes()],
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось удалить воркера.",
+            )
+        })?;
+    if changed == 0 {
+        return Err((StatusCode::NOT_FOUND, "Аккаунт не найден."));
+    }
+    workers.forget(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct GroupLinkForm {
+    link: String,
+    #[serde(default)]
+    join: bool,
+}
+
+#[derive(Serialize)]
+struct GroupStatus {
+    state: String,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GroupLinkResponse {
+    access: Option<GroupAccess>,
+    status: GroupStatus,
+}
+
+fn group_link_state(access: &GroupAccess) -> &'static str {
+    match access {
+        GroupAccess::Member { .. } => "ok",
+        GroupAccess::CanJoin {
+            approval_required: true,
+            ..
+        } => "approval_required",
+        GroupAccess::CanJoin { .. } => "not_member",
+        GroupAccess::Pending => "pending",
+    }
+}
+
+async fn check_group_link(
+    State(db): State<Arc<Client>>,
+    Extension(api_id): Extension<i32>,
+    Extension(workers): Extension<Arc<Workers>>,
+    Path(id): Path<i64>,
+    Form(form): Form<GroupLinkForm>,
+) -> Response {
+    let Some(link) = GroupLink::parse(&form.link) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Вставь ссылку t.me/имя_группы или t.me/+приглашение.",
+        )
+            .into_response();
+    };
+    let Ok(_permit) = workers.sending.try_acquire() else {
+        return (
+            StatusCode::CONFLICT,
+            "Дождись завершения текущего действия воркера и повтори проверку.",
+        )
+            .into_response();
+    };
+    let access = match SharedSession::open_account_on(Arc::clone(&db), id).await {
+        Ok(session) => group_access(session, api_id, id, link, form.join).await,
+        Err(_) => Err(anyhow::anyhow!("Не удалось открыть сессию воркера.")),
+    };
+    let (access, state, error) = match access {
+        Ok(access) => {
+            let state = group_link_state(&access);
+            (Some(access), state, None)
+        }
+        Err(error) => (None, "error", Some(error.to_string())),
+    };
+    let profile = account_profile(id);
+    match db
+        .query_opt(
+            include_str!("../sql/workers/save_group_access.sql"),
+            &[&profile.as_bytes(), &state, &error],
+        )
+        .await
+    {
+        Ok(Some(row)) => Json(GroupLinkResponse {
+            access,
+            status: GroupStatus {
+                state: row.get(0),
+                error: row.get(1),
+            },
+        })
+        .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Аккаунт не найден.").into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Не удалось сохранить статус группы. Проверь ссылку ещё раз.",
+        )
+            .into_response(),
+    }
 }
 
 async fn refresh_profile(
@@ -497,6 +643,7 @@ struct ImportResult {
 
 async fn upload(
     State(db): State<Arc<Client>>,
+    Extension(workers): Extension<Arc<Workers>>,
     mut files: Multipart,
 ) -> Result<Json<ImportResult>, ApiError> {
     let io_error = (
@@ -545,7 +692,8 @@ async fn upload(
     if PeerId::user(id).is_none() {
         return Err(invalid);
     }
-    let imported = import_account(db.as_ref(), account)
+    let _permit = workers.sending.try_acquire().map_err(|_| WORKER_BUSY)?;
+    let imported = import_account(db.as_ref(), account, true)
         .await
         .map_err(|_| io_error)?
         == 1;
@@ -677,11 +825,31 @@ mod tests {
     }
 
     #[test]
+    fn group_status_distinguishes_approval_from_a_sent_request() {
+        assert_eq!(
+            group_link_state(&GroupAccess::CanJoin {
+                title: "Test".into(),
+                approval_required: true
+            }),
+            "approval_required"
+        );
+        assert_eq!(group_link_state(&GroupAccess::Pending), "pending");
+        assert_eq!(
+            group_link_state(&GroupAccess::Member {
+                title: "Test".into(),
+                chat_id: "-42".into()
+            }),
+            "ok"
+        );
+    }
+
+    #[test]
     fn schedule_requires_all_three_parameters() {
         let delivery = |chat, text: &str, interval_minutes| Delivery {
             chat,
             text: text.into(),
             interval_minutes,
+            send_immediately: false,
         };
         assert_eq!(
             delivery(Some(-42), "test", Some(5)).into_schedule(),

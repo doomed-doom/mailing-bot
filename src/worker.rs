@@ -46,7 +46,10 @@ impl Schedule {
 
 #[derive(Clone)]
 enum Command {
-    Run(Option<Schedule>),
+    Run {
+        schedule: Option<Schedule>,
+        immediately: bool,
+    },
     Stop,
 }
 
@@ -102,6 +105,7 @@ impl Workers {
         &self,
         id: i64,
         schedule: Option<Schedule>,
+        send_immediately: bool,
         mut send: F,
     ) -> Option<WorkerStatus>
     where
@@ -113,7 +117,10 @@ impl Workers {
             return None;
         }
         let initial = Schedule::status(&schedule);
-        let (command, mut commands) = watch::channel(Command::Run(schedule));
+        let (command, mut commands) = watch::channel(Command::Run {
+            schedule,
+            immediately: send_immediately,
+        });
         let (status, receiver) = watch::channel(initial.clone());
         jobs.insert(
             id,
@@ -124,11 +131,17 @@ impl Workers {
         );
         let sending = Arc::clone(&self.sending);
         tokio::spawn(async move {
+            let mut first = true;
             let terminal = loop {
                 let command = commands.borrow_and_update().clone();
-                let Command::Run(schedule) = command else {
+                let Command::Run {
+                    schedule,
+                    immediately,
+                } = command
+                else {
                     break WorkerStatus::Off;
                 };
+                let immediate = std::mem::take(&mut first) && immediately;
                 status.send_replace(Schedule::status(&schedule));
                 let Some(schedule) = schedule else {
                     if commands.changed().await.is_err() {
@@ -136,13 +149,15 @@ impl Workers {
                     }
                     continue;
                 };
-                tokio::select! {
-                    biased;
-                    changed = commands.changed() => {
-                        if changed.is_err() { break WorkerStatus::Off; }
-                        continue;
-                    },
-                    _ = tokio::time::sleep(schedule.delay) => {},
+                if !immediate {
+                    tokio::select! {
+                        biased;
+                        changed = commands.changed() => {
+                            if changed.is_err() { break WorkerStatus::Off; }
+                            continue;
+                        },
+                        _ = tokio::time::sleep(schedule.delay) => {},
+                    }
                 }
                 let permit = tokio::select! {
                     biased;
@@ -166,14 +181,24 @@ impl Workers {
     pub(crate) fn configure(&self, id: i64, schedule: Option<Schedule>) {
         if let Some(job) = self.jobs.lock().unwrap().get(&id) {
             job.command.send_if_modified(|command| {
-                if let Command::Run(previous) = command
+                if let Command::Run {
+                    schedule: previous,
+                    immediately,
+                } = command
                     && *previous != schedule
                 {
                     *previous = schedule;
+                    *immediately = false;
                     return true;
                 }
                 false
             });
+        }
+    }
+
+    pub(crate) fn forget(&self, id: i64) {
+        if let Some(job) = self.jobs.lock().unwrap().remove(&id) {
+            job.command.send_replace(Command::Stop);
         }
     }
 
@@ -205,7 +230,7 @@ mod tests {
         let (finish, finished) = oneshot::channel();
         let mut send_once = Some((began, finished));
         assert_eq!(
-            workers.start(42, schedule(Duration::ZERO), move |_| {
+            workers.start(42, schedule(Duration::from_secs(60)), true, move |_| {
                 let (began, finished) = send_once.take().unwrap();
                 async move {
                     began.send(()).unwrap();
@@ -217,10 +242,13 @@ mod tests {
         assert_eq!(workers.statuses()[&42], WorkerStatus::Active);
         assert!(
             workers
-                .start(42, None, |_| async { unreachable!() })
+                .start(42, None, false, |_| async { unreachable!() })
                 .is_none()
         );
-        started.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(workers.statuses()[&42], WorkerStatus::Active);
         workers.stop(42);
         assert_eq!(workers.statuses()[&42], WorkerStatus::Stopping);
@@ -239,12 +267,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn immediate_start_skips_only_the_first_delay() {
+        let workers = Workers::default();
+        let (sent, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        for (id, immediately) in [(42, true), (43, false)] {
+            let sent = sent.clone();
+            workers
+                .start(
+                    id,
+                    schedule(Duration::from_secs(60)),
+                    immediately,
+                    move |_| {
+                        let _ = sent.send(id);
+                        async { Ok(()) }
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), messages.recv())
+                .await
+                .unwrap(),
+            Some(42)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), messages.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn missing_settings_pause_the_worker_without_turning_it_off() {
         let workers = Arc::new(Workers::default());
         let (send, mut received) = oneshot::channel::<()>();
         let mut send = Some(send);
         assert_eq!(
-            workers.start(42, None, move |_| {
+            workers.start(42, None, true, move |_| {
                 let sent = send.take().unwrap();
                 async move {
                     let _ = sent.send(());
