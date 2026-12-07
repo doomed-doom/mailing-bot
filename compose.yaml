@@ -3,8 +3,8 @@ services:
     build: .
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     environment:
-      api_id: ${api_id:-}
-      api_hash: ${api_hash:-}
+      api_id: "${api_id:?Укажи api_id приложения Telegram в .env или окружении}"
+      api_hash: "${api_hash:?Укажи api_hash приложения Telegram в .env или окружении}"
       DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://admin:${POSTGRES_PASSWORD}@postgres:5432/mailing_bot}
     depends_on:
       postgres:

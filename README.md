@@ -11,7 +11,7 @@
    POSTGRES_PASSWORD=твой_пароль
    ```
 
-   `api_id` и `api_hash` получи на [my.telegram.org](https://my.telegram.org/apps). Для новой базы сгенерируй пароль через `openssl rand -hex 32`, для существующей сохрани текущий. `DATABASE_URL` для Docker не нужен. Если пароль требует URL-кодирования, задай `DOCKER_DATABASE_URL` с закодированным паролем и хостом `postgres`. Не коммить `.env` и `tdata`.
+   Оба поля обязательны: `api_id` и `api_hash` получи на [my.telegram.org](https://my.telegram.org/apps). Для новой базы сгенерируй пароль через `openssl rand -hex 32`, для существующей сохрани текущий. `DATABASE_URL` для Docker не нужен. Если пароль требует URL-кодирования, задай `DOCKER_DATABASE_URL` с закодированным паролем и хостом `postgres`. Не коммить `.env` и `tdata`.
 3. Собери и запусти всё одной командой:
 
    ```bash
